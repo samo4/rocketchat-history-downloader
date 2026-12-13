@@ -68,7 +68,10 @@ def file_upload_ref(url):
 
 
 def files_in_message(message, include_thumbnails):
-    """Yield (file_id, name, size) for every upload referenced by a message."""
+    """Yield (file_id, name, size, mime, quoted) for every upload in a message.
+
+    quoted=True means the file belongs to another message that this one quotes.
+    """
     seen = set()
     image_names = set()
     main = message.get('file')
@@ -84,24 +87,25 @@ def files_in_message(message, include_thumbnails):
             if is_thumb and not include_thumbnails:
                 continue
         seen.add(entry['_id'])
-        yield entry['_id'], entry.get('name') or entry['_id'], entry.get('size'), entry.get('type')
+        yield entry['_id'], entry.get('name') or entry['_id'], entry.get('size'), entry.get('type'), False
 
-    def walk(attachments):
+    def walk(attachments, quoted=False):
         # quoted messages ("reply with quote") nest their own attachments
         for attachment in attachments or []:
             if not isinstance(attachment, dict):
                 continue
-            yield attachment
-            yield from walk(attachment.get('attachments'))
+            inner = quoted or bool(attachment.get('message_link'))
+            yield attachment, inner
+            yield from walk(attachment.get('attachments'), inner)
 
-    for attachment in walk(message.get('attachments')):
+    for attachment, quoted in walk(message.get('attachments')):
         for key in ('title_link', 'image_url', 'video_url', 'audio_url'):
             ref = file_upload_ref(attachment.get(key))
             if ref and ref[0] not in seen:
                 if key == 'image_url' and not include_thumbnails and seen:
                     continue  # image_url of an upload usually points to its thumbnail
                 seen.add(ref[0])
-                yield ref[0], ref[1], None, None
+                yield ref[0], ref[1], None, None, quoted
 
 
 def collect(history_dir, attachments_dir, room_filter, include_thumbnails):
@@ -119,14 +123,18 @@ def collect(history_dir, attachments_dir, room_filter, include_thumbnails):
             logger.error('Cannot read %s: %s', json_file, exc)
             continue
         for message in messages:
-            for file_id, name, size, mime in files_in_message(message, include_thumbnails):
-                if file_id in jobs:
+            for file_id, name, size, mime, quoted in files_in_message(message,
+                                                                      include_thumbnails):
+                # a file is stored with the message that posted it; a quote only
+                # claims it when the original message is not in the archive
+                if file_id in jobs and (quoted or not jobs[file_id]['quoted']):
                     continue
                 filename = '%s_%s_%s' % (message['ts'][:10], file_id, safe_filename(name))
                 if mime and not os.path.splitext(name)[1]:
                     filename += mimetypes.guess_extension(mime) or ''
                 jobs[file_id] = {
                     'file_id': file_id,
+                    'quoted': quoted,
                     'name': name,
                     'size': size,
                     'room': room,
