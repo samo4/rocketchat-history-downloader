@@ -1,5 +1,11 @@
 # Export and Download Rocket.Chat Logs, History and Attachments
 
+## TLDR
+
+run `run.sh` for an incremental export and attachment download.
+
+## Overview
+
 `export-history.py` downloads the raw JSON history of every room your account
 can read: joined public channels, private groups, discussions, teams, direct
 messages and, optionally, public channels you have not joined. It stores one
@@ -18,8 +24,8 @@ Requires Python 3.8 or later and `requests`.
     cp settings.cfg.EXAMPLE settings.cfg
 
 In `settings.cfg`, set `server` and either a personal access token
-(`user_id` + `auth_token`, created under *My Account → Personal Access
-Tokens*) or `user` + `pass`. A token is recommended, because password login
+(`user_id` + `auth_token`, created under _My Account → Personal Access
+Tokens_) or `user` + `pass`. A token is recommended, because password login
 does not work with 2FA or SSO.
 
 ## Usage
