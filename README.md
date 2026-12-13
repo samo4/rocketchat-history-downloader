@@ -101,3 +101,9 @@ the thread's parent message.
   added" and "user removed"), so a room's message counter can be higher than
   the number of messages exported.
 - Livechat rooms are skipped.
+- Not archived:
+  - user avatars
+  - custom emoji images
+  - images in link previews (they are hosted on outside sites)
+  - earlier versions of edited messages (only the current text and the
+    edit time are kept)
