@@ -322,6 +322,31 @@ def fetch_room_history(client, room_id, room_type, oldest, latest, page_size):
         cursor = min(parse_rc_date(m['ts']) for m in new)
 
 
+LEGACY_DAY_FILE = re.compile(r'^(\d{4}-\d{2}-\d{2})-.+\.json$')
+
+
+def migrate_legacy_files(room_dir):
+    """Fold old '<YYYY-MM-DD>-<room>.json' files into '<YYYY-MM-DD>.json'."""
+    if not os.path.isdir(room_dir):
+        return
+    for filename in sorted(os.listdir(room_dir)):
+        match = LEGACY_DAY_FILE.match(filename)
+        if not match:
+            continue
+        legacy_path = os.path.join(room_dir, filename)
+        with open(legacy_path, 'r', encoding='utf-8') as f:
+            legacy = json.load(f).get('messages', [])
+        # existing canonical copies win; legacy only fills in what is missing
+        canonical = os.path.join(room_dir, match.group(1) + '.json')
+        existing = set()
+        if os.path.isfile(canonical):
+            with open(canonical, 'r', encoding='utf-8') as f:
+                existing = {m['_id'] for m in json.load(f).get('messages', [])}
+        write_day_files(room_dir, [m for m in legacy if m['_id'] not in existing])
+        os.remove(legacy_path)
+        logger.info('    migrated legacy file %s', filename)
+
+
 def write_day_files(room_dir, messages):
     """Merge messages into <room_dir>/<YYYY-MM-DD>.json. Returns (days, new)."""
     by_day = {}
@@ -445,6 +470,7 @@ def main():
         logger.info('[%d/%d] %s (%s) from %s', index, len(room_ids), room['label'], rid,
                     oldest or 'beginning')
         try:
+            migrate_legacy_files(os.path.join(output_dir, room['name']))
             messages = fetch_room_history(client, rid, room['type'], oldest, end_time,
                                           page_size)
             days, added = write_day_files(os.path.join(output_dir, room['name']), messages)

@@ -51,3 +51,5 @@ Pipfile.lock
 .venv/
 attachments/
 *.part
+*.log.*
+*.bak-*

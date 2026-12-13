@@ -1,67 +1,80 @@
-# Export and Download Rocket.Chat Logs and History
+# Export and Download Rocket.Chat Logs, History and Attachments
 
-The rocketchat-history-downloader downloads and stores raw JSON channel history for joined channels, private groups, and direct messages. It keeps track of what has already been downloaded and supports ongoing periodic retrieval of new history.
+`export-history.py` downloads the raw JSON history of every room your account
+can read: joined public channels, private groups, discussions, teams, direct
+messages and, optionally, public channels you have not joined. It stores one
+JSON file per room per UTC day and remembers how far it got, so you can re-run
+it periodically.
 
-Stores one JSON history file per channel per day in a directory of your choice.
+`download-attachments.py` downloads every uploaded file (images, PDFs and
+others) referenced by the exported history.
 
-## Getting Started
+## Setup
 
-### Prerequisites
+Requires Python 3.8 or later and `requests`.
 
-* Python >= 3.5
-  * [Pipenv](https://github.com/pypa/pipenv), ideally
-  * [rocketchat_API](https://github.com/jadolg/rocketchat_API) Python API wrapper for Rocket.Chat 
-* A user account on a [Rocket.Chat](https://rocket.chat/) server that exposes its REST API
+    python -m venv .venv
+    .venv/bin/pip install -r requirements.txt      # Windows: .venv\Scripts\pip
+    cp settings.cfg.EXAMPLE settings.cfg
 
-### Installing
-
-Install requirements from Pipfile (assuming you have [Pipenv](https://github.com/pypa/pipenv) installed already)
-
-    $ pipenv install
-    
-Create a directory to store downloaded history files
-
-    $ mkdir history-files
-
-Create and update settings.cfg
-
-    $ cp settings.cfg.EXAMPLE settings.cfg
-
-Example settings: 
-```
-[files]
-history_output_dir = ./history-files/
-history_statefile = rocketchat-history-statefile.pkl
-
-[rc-api]
-user = username_goes_here
-pass = pwd_goes_here
-server = https://demo.rocket.chat
-max_msg_count_per_day = 99999
-pause_seconds = 1
-```
+In `settings.cfg`, set `server` and either a personal access token
+(`user_id` + `auth_token`, created under *My Account → Personal Access
+Tokens*) or `user` + `pass`. A token is recommended, because password login
+does not work with 2FA or SSO.
 
 ## Usage
 
-Download all not-previously-downloaded history for all joined channels, private groups, and direct messages.
->Note: this updates the state file to record what has been downloaded so that it won't be downloaded again upon subsequent executions.
-
 ```
-pipenv run python export-history.py settings.cfg
-```
+python export-history.py settings.cfg              # incremental: new messages since last run
+python export-history.py --full settings.cfg       # re-sweep everything (repairs gaps, picks up edits)
+python export-history.py -c room-name settings.cfg # a single room (name or _id)
+python export-history.py -s 2020-01-01 -e 2020-12-31 -r settings.cfg   # one-off window, state untouched
 
-Download history for a specific time period. Update state file with last-downloaded time for all channels etc.
-
-```
-pipenv run python export-history.py -s 2000-01-01 -e 2018-01-01 settings.cfg
+python download-attachments.py settings.cfg        # all files, resumable
+python download-attachments.py --dry-run settings.cfg
+python download-attachments.py --thumbnails settings.cfg   # also server-made thumbnails
 ```
 
-Run a one-off download of history for a specific time period and do not store last-downloaded dates (or anything else) in state file
+`run.sh` runs an incremental export followed by an attachment download, so you
+can schedule it with cron or Task Scheduler.
+
+## Output
 
 ```
-pipenv run python export-history.py -s 2000-01-01 -e 2018-01-01 -r settings.cfg
+history-files/<room>/<YYYY-MM-DD>.json   {"messages": [...newest first...], "success": true}
+attachments/<room>/<YYYY-MM-DD>_<fileId>_<name>
+attachments/_index.jsonl                 file id -> room, message, thread, author, ts, path
 ```
 
-### Logging
+Each run merges messages into the existing day files by message `_id`:
 
-By default, debug and info output from any execution is written to the console and logged to a file called export-history.log
+- Running again never duplicates anything.
+- Edits are updated.
+- Messages later deleted on the server are kept locally.
+
+Thread replies are part of the room history. Their `tmid` field holds the id of
+the thread's parent message.
+
+## How it treats the server
+
+- **Few requests.** History is paged with a cursor, newest to oldest, fetching
+  `page_size` messages per request (default 1000). A full sweep of about 500k
+  messages takes a few hundred calls; an incremental run takes about 2 calls
+  per room.
+- **Rate limits.** Rocket.Chat limits REST calls per user per endpoint and
+  reports the budget in the `X-RateLimit-Limit`, `-Remaining` and `-Reset`
+  headers. The exporter issues REST calls one at a time, at most one every
+  `pause_seconds`. Parallel calls would only drain the same per-user budget
+  faster. When the remaining budget runs low, it sleeps until the window
+  resets. On HTTP 429 or `error-too-many-requests` it waits as instructed, and
+  it retries server errors with exponential backoff.
+- **Attachment downloads.** `/file-upload/` is not covered by the REST rate
+  limiter. A small thread pool (`download_workers`, default 4) is used, and
+  every worker backs off on 429 or 503 responses.
+
+## Limitations
+
+- Servers usually hide some system messages from history (for example "user
+  added" and "user removed"), so a room's message counter can be higher than
+  the number of messages exported.
+- Livechat rooms are skipped.
