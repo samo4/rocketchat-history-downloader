@@ -1,328 +1,290 @@
 """
 Description:
-    Download all attachments found in the JSON history files that were
-    previously exported using export-history.py. This script will traverse
-    all JSON files, extract attachment information, and download complete
-    files from the Rocket.Chat server.
+    Download every uploaded file (images, PDFs, spreadsheets, ...) referenced
+    by the JSON history exported with export-history.py.
 
-Dependencies:
-    rocketchat_API - Python API wrapper for Rocket.Chat
-        https://github.com/jadolg/rocketchat_API
-        (pipenv install rocketchat_API)
+    Files are found from each message's `files` / `file` fields (and, for
+    anything else, attachment links that point at /file-upload/), de-duplicated
+    by file id and saved as
 
-Configuration:
-    settings.cfg contains Rocket.Chat login information and file paths
+        <attachments_dir>/<room>/<YYYY-MM-DD>_<fileid>_<name>
+
+    An index (<attachments_dir>/_index.jsonl) maps every file id to its room,
+    message, author, timestamp and saved path.
+
+    Downloads are resumable: completed files are skipped, partial downloads
+    are written to *.part and renamed only when finished.
+
+Politeness:
+    /file-upload/ is not covered by the REST API rate limiter, but bulk
+    downloading is still load on the server. A small fixed thread pool
+    (`download_workers`, default 4) is used, and any HTTP 429 / 503 response
+    makes every worker back off (honouring Retry-After).
 
 Commands:
-    pipenv run python download-attachments.py settings.cfg
-    pipenv run python download-attachments.py settings.cfg --dry-run
-    pipenv run python download-attachments.py settings.cfg --skip-existing
-
-Notes:
-    - Attachments are organized by room and date in the attachments/ subdirectory
-    - File metadata is stored in a JSON index for tracking purposes
-    - Skips files that are already downloaded (unless --overwrite is specified)
-
-Author:
-    Generated for Rocket.Chat attachment management
+    python download-attachments.py settings.cfg
+    python download-attachments.py --dry-run settings.cfg
+    python download-attachments.py --thumbnails settings.cfg   # also thumbnails
+    python download-attachments.py -c pam-jam-room settings.cfg
 """
-import datetime
-import json
-import os
-import logging
 import argparse
+import concurrent.futures
 import configparser
+import json
+import logging
+import mimetypes
+import os
+import re
+import sys
+import threading
+import time
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, unquote, urlparse
+
 import requests
-from time import sleep
+
+VERSION = 2.0
+logger = logging.getLogger('download-attachments')
 
 
-#
-# Initialize stuff
-#
-VERSION = 1.0
-DATE_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+def safe_filename(name, max_len=120):
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip().rstrip('.')
+    if len(name) > max_len:
+        stem, dot, ext = name.rpartition('.')
+        name = (stem[:max_len - len(ext) - 1] + '.' + ext) if dot and len(ext) < 10 \
+            else name[:max_len]
+    return name or 'file'
 
 
-#
-# Functions
-#
-def setup_logging(log_file='download-attachments.log'):
-    """Configure logging for the script"""
-    logger = logging.getLogger(__name__)
+def file_upload_ref(url):
+    """'/file-upload/<id>/<name>' (absolute or relative) -> (id, name) or None."""
+    if not url:
+        return None
+    path = urlparse(url).path
+    match = re.match(r'^/file-upload/([^/]+)/(.+)$', path)
+    if not match:
+        return None
+    return match.group(1), unquote(match.group(2))
+
+
+def files_in_message(message, include_thumbnails):
+    """Yield (file_id, name, size) for every upload referenced by a message."""
+    seen = set()
+    image_names = set()
+    main = message.get('file')
+    entries = message.get('files') or ([main] if main else [])
+    for entry in entries:
+        if not entry or not entry.get('_id'):
+            continue
+        # Rocket.Chat stores an auto-generated thumbnail as an extra image
+        # entry right after the original, with the same name.
+        if (entry.get('type') or '').startswith('image/'):
+            is_thumb = entry.get('typeGroup') == 'thumb' or entry.get('name') in image_names
+            image_names.add(entry.get('name'))
+            if is_thumb and not include_thumbnails:
+                continue
+        seen.add(entry['_id'])
+        yield entry['_id'], entry.get('name') or entry['_id'], entry.get('size'), entry.get('type')
+
+    for attachment in message.get('attachments') or []:
+        for key in ('title_link', 'image_url', 'video_url', 'audio_url'):
+            ref = file_upload_ref(attachment.get(key))
+            if ref and ref[0] not in seen:
+                if key == 'image_url' and not include_thumbnails and seen:
+                    continue  # image_url of an upload usually points to its thumbnail
+                seen.add(ref[0])
+                yield ref[0], ref[1], None, None
+
+
+def collect(history_dir, attachments_dir, room_filter, include_thumbnails):
+    """Scan history files and build the list of download jobs (deduped by id)."""
+    jobs = {}
+    history = Path(history_dir)
+    for json_file in sorted(history.rglob('*.json')):
+        room = json_file.parent.name
+        if room_filter and room != room_filter:
+            continue
+        try:
+            with open(json_file, 'r', encoding='utf-8') as f:
+                messages = json.load(f).get('messages', [])
+        except (OSError, ValueError) as exc:
+            logger.error('Cannot read %s: %s', json_file, exc)
+            continue
+        for message in messages:
+            for file_id, name, size, mime in files_in_message(message, include_thumbnails):
+                if file_id in jobs:
+                    continue
+                filename = '%s_%s_%s' % (message['ts'][:10], file_id, safe_filename(name))
+                if mime and not os.path.splitext(name)[1]:
+                    filename += mimetypes.guess_extension(mime) or ''
+                jobs[file_id] = {
+                    'file_id': file_id,
+                    'name': name,
+                    'size': size,
+                    'room': room,
+                    'message_id': message.get('_id'),
+                    'thread_id': message.get('tmid'),
+                    'ts': message.get('ts'),
+                    'username': (message.get('u') or {}).get('username'),
+                    'path': os.path.join(attachments_dir, room, filename),
+                }
+    return list(jobs.values())
+
+
+class Downloader:
+    def __init__(self, server, headers, workers, timeout=300, max_retries=5):
+        self.server = server.rstrip('/')
+        self.headers = headers
+        self.workers = workers
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.local = threading.local()
+        self.pause_until = 0.0
+        self.lock = threading.Lock()
+
+    def session(self):
+        if not hasattr(self.local, 'session'):
+            s = requests.Session()
+            s.headers.update(self.headers)
+            s.headers['User-Agent'] = 'rocketchat-history-downloader/%s' % VERSION
+            self.local.session = s
+        return self.local.session
+
+    def _wait_for_global_pause(self):
+        while True:
+            with self.lock:
+                wait = self.pause_until - time.time()
+            if wait <= 0:
+                return
+            time.sleep(min(wait, 5))
+
+    def _pause_everyone(self, seconds):
+        with self.lock:
+            self.pause_until = max(self.pause_until, time.time() + seconds)
+
+    def fetch(self, job):
+        """Returns 'downloaded', 'skipped', 'missing' or 'failed'."""
+        path = job['path']
+        if os.path.isfile(path) and os.path.getsize(path) > 0 \
+                and (not job['size'] or os.path.getsize(path) == job['size']):
+            return 'skipped'
+        url = '%s/file-upload/%s/%s' % (self.server, job['file_id'], quote(job['name']))
+        part = path + '.part'
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        for attempt in range(1, self.max_retries + 1):
+            self._wait_for_global_pause()
+            try:
+                with self.session().get(url, timeout=self.timeout, stream=True) as response:
+                    if response.status_code in (429, 503):
+                        retry_after = response.headers.get('Retry-After', '')
+                        wait = int(retry_after) if retry_after.isdigit() else 30 * attempt
+                        logger.warning('HTTP %s from server, all workers pausing %ds',
+                                       response.status_code, wait)
+                        self._pause_everyone(wait)
+                        continue
+                    if response.status_code == 404:
+                        logger.warning('Missing on server (404): %s [%s]', job['name'],
+                                       job['file_id'])
+                        return 'missing'
+                    if response.status_code in (401, 403):
+                        logger.error('Not authorized (%s) for %s', response.status_code, url)
+                        return 'failed'
+                    response.raise_for_status()
+                    with open(part, 'wb') as f:
+                        for chunk in response.iter_content(chunk_size=256 * 1024):
+                            f.write(chunk)
+                os.replace(part, path)
+                return 'downloaded'
+            except (requests.RequestException, OSError) as exc:
+                wait = min(120, 5 * 2 ** (attempt - 1))
+                logger.warning('%s (attempt %d/%d): %s; retrying in %ds',
+                               job['name'], attempt, self.max_retries, exc, wait)
+                time.sleep(wait)
+        if os.path.exists(part):
+            os.remove(part)
+        logger.error('Giving up on %s [%s]', job['name'], job['file_id'])
+        return 'failed'
+
+
+def setup_logging(log_file):
     logger.setLevel(logging.DEBUG)
-    
-    # File handler
-    fh = logging.FileHandler(log_file)
+    formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+    fh = logging.FileHandler(log_file, encoding='utf-8')
     fh.setLevel(logging.DEBUG)
-    
-    # Console handler
+    fh.setFormatter(formatter)
     ch = logging.StreamHandler()
     ch.setLevel(logging.INFO)
-    
-    # Formatter
-    formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
-    fh.setFormatter(formatter)
     ch.setFormatter(formatter)
-    
     logger.addHandler(fh)
     logger.addHandler(ch)
-    
-    return logger
-
-
-def get_attachment_download_url(base_url, attachment):
-    """
-    Extract and construct the full download URL from attachment object.
-    Returns the full URL or None if not found.
-    """
-    if not attachment.get('title_link'):
-        return None
-    
-    title_link = attachment['title_link']
-    # If it's already a full URL, return it
-    if title_link.startswith('http'):
-        return title_link
-    
-    # Otherwise, join it with the base server URL
-    return urljoin(base_url, title_link)
-
-
-def get_filename_from_attachment(attachment):
-    """Extract filename from attachment object"""
-    # Try title first
-    if attachment.get('title'):
-        return attachment['title'].replace('/', '_').replace('\\', '_')
-    
-    # Try name field
-    if attachment.get('name'):
-        return attachment['name'].replace('/', '_').replace('\\', '_')
-    
-    # Fallback to file ID
-    if attachment.get('_id'):
-        return attachment['_id']
-    
-    return 'unknown_file'
-
-
-def create_output_structure(base_dir, room_name):
-    """Create directory structure for attachments"""
-    room_dir = os.path.join(base_dir, room_name)
-    os.makedirs(room_dir, exist_ok=True)
-    return room_dir
-
-
-def download_file(url, file_path, session, logger, timeout=30):
-    """
-    Download a file from URL and save to file_path.
-    Returns True if successful, False otherwise.
-    """
-    try:
-        response = session.get(url, timeout=timeout, stream=True)
-        response.raise_for_status()
-        
-        # Create parent directories if needed
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        
-        # Write file in chunks
-        with open(file_path, 'wb') as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                if chunk:
-                    f.write(chunk)
-        
-        logger.info(f'Downloaded: {file_path}')
-        return True
-        
-    except requests.exceptions.RequestException as e:
-        logger.error(f'Failed to download {url}: {str(e)}')
-        return False
-    except IOError as e:
-        logger.error(f'Failed to save {file_path}: {str(e)}')
-        return False
-
-
-def process_message(message, room_name, attachments_dir, session, logger, stats):
-    """Process a single message and download its attachments"""
-    if 'attachments' not in message or not message['attachments']:
-        return
-    
-    for attachment in message['attachments']:
-        download_url = get_attachment_download_url(session.base_url, attachment)
-        if not download_url:
-            logger.warning(f"No download URL found for attachment in message {message.get('_id')}")
-            stats['skipped'] += 1
-            continue
-        
-        # Create filename with timestamp to avoid collisions
-        base_filename = get_filename_from_attachment(attachment)
-        # Add message ID and timestamp to ensure uniqueness
-        msg_timestamp = message.get('ts', 'unknown').replace(':', '-').replace('T', '_').replace('Z', '')
-        unique_filename = f"{msg_timestamp}_{base_filename}"
-        
-        file_path = os.path.join(attachments_dir, room_name, unique_filename)
-        
-        # Skip if file already exists (unless overwrite is enabled)
-        if os.path.exists(file_path) and not session.overwrite:
-            logger.debug(f'Skipping existing file: {file_path}')
-            stats['skipped'] += 1
-            continue
-        
-        # Download the file
-        if download_file(download_url, file_path, session.requests_session, logger):
-            stats['downloaded'] += 1
-            
-            # Store metadata
-            metadata = {
-                'message_id': message.get('_id'),
-                'room': room_name,
-                'timestamp': message.get('ts'),
-                'username': message.get('u', {}).get('username'),
-                'original_filename': get_filename_from_attachment(attachment),
-                'download_url': download_url,
-                'saved_path': file_path,
-                'file_size': os.path.getsize(file_path) if os.path.exists(file_path) else 0
-            }
-            
-            if not hasattr(session, 'metadata_list'):
-                session.metadata_list = []
-            session.metadata_list.append(metadata)
-        else:
-            stats['failed'] += 1
-
-
-def process_json_file(json_file, room_name, attachments_dir, session, logger, stats):
-    """Process a single JSON history file"""
-    try:
-        with open(json_file, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        
-        if 'messages' not in data:
-            logger.warning(f'No messages found in {json_file}')
-            return
-        
-        for message in data['messages']:
-            process_message(message, room_name, attachments_dir, session, logger, stats)
-            
-    except json.JSONDecodeError as e:
-        logger.error(f'Failed to parse JSON file {json_file}: {str(e)}')
-    except IOError as e:
-        logger.error(f'Failed to read file {json_file}: {str(e)}')
-
-
-def process_history_directory(history_dir, attachments_dir, session, logger, dry_run=False):
-    """Recursively process all JSON files in the history directory"""
-    stats = {
-        'files_processed': 0,
-        'downloaded': 0,
-        'skipped': 0,
-        'failed': 0
-    }
-    
-    history_path = Path(history_dir)
-    
-    # Find all JSON files
-    json_files = list(history_path.rglob('*.json'))
-    logger.info(f'Found {len(json_files)} JSON files to process')
-    
-    for json_file in json_files:
-        # Extract room name from directory structure
-        # Assuming structure: history-files/room-name/date-roomname.json
-        room_name = json_file.parent.name
-        
-        logger.info(f'Processing: {room_name} - {json_file.name}')
-        
-        if not dry_run:
-            process_json_file(str(json_file), room_name, attachments_dir, session, logger, stats)
-        
-        stats['files_processed'] += 1
-    
-    return stats
-
-
-def save_metadata_index(attachments_dir, metadata_list, logger):
-    """Save metadata index of downloaded attachments"""
-    index_file = os.path.join(attachments_dir, '_attachment_index.json')
-    
-    try:
-        with open(index_file, 'w', encoding='utf-8') as f:
-            json.dump(metadata_list, f, indent=2)
-        logger.info(f'Metadata index saved to {index_file}')
-    except IOError as e:
-        logger.error(f'Failed to save metadata index: {str(e)}')
 
 
 def main():
-    """Main execution function"""
-    # Parse arguments
-    argparser_main = argparse.ArgumentParser(
-        description='Download attachments from Rocket.Chat history files')
-    argparser_main.add_argument('configfile',
-                                help='Location of configuration file')
-    argparser_main.add_argument('-d', '--dry-run',
-                                action='store_true',
-                                help='Run without downloading (test mode)')
-    argparser_main.add_argument('-o', '--overwrite',
-                                action='store_true',
-                                help='Overwrite existing files')
-    argparser_main.add_argument('--skip-existing',
-                                action='store_true',
-                                help='Skip files that already exist')
-    
-    args = argparser_main.parse_args()
-    
-    # Setup logging
-    logger = setup_logging()
-    
-    logger.info('=' * 80)
-    logger.info(f'Rocket.Chat Attachment Downloader v{VERSION}')
-    logger.info('=' * 80)
-    
-    # Read configuration
-    config_main = configparser.ConfigParser()
-    config_main.read(args.configfile)
-    
-    history_dir = config_main['files']['history_output_dir']
-    server_url = config_main['rc-api']['server']
-    
-    # Create attachments directory
-    attachments_base_dir = os.path.join(os.path.dirname(history_dir), 'attachments')
-    os.makedirs(attachments_base_dir, exist_ok=True)
-    
-    logger.info(f'History directory: {history_dir}')
-    logger.info(f'Attachments directory: {attachments_base_dir}')
-    logger.info(f'Server URL: {server_url}')
-    
+    parser = argparse.ArgumentParser(description='Download attachments from exported history')
+    parser.add_argument('configfile', help='Location of configuration file')
+    parser.add_argument('-d', '--dry-run', action='store_true',
+                        help='Only list what would be downloaded')
+    parser.add_argument('-c', '--channel', help='Only this room (directory name)')
+    parser.add_argument('--thumbnails', action='store_true',
+                        help='Also download server-generated image thumbnails')
+    parser.add_argument('-w', '--workers', type=int,
+                        help='Parallel downloads (overrides download_workers)')
+    args = parser.parse_args()
+
+    config = configparser.ConfigParser()
+    if not config.read(args.configfile):
+        sys.exit('Cannot read config file %s' % args.configfile)
+    files = config['files']
+    api = config['rc-api']
+    setup_logging(files.get('attachments_log_file', 'download-attachments.log'))
+
+    history_dir = files['history_output_dir']
+    attachments_dir = files.get('attachments_dir', './attachments/')
+    workers = args.workers or api.getint('download_workers', fallback=4)
+
+    headers = {}
+    user_id = api.get('user_id') or api.get('user')
+    if user_id and api.get('auth_token'):
+        headers = {'X-User-Id': user_id, 'X-Auth-Token': api['auth_token']}
+    else:
+        logger.warning('No user_id/auth_token configured: downloads will fail if the '
+                       'server protects uploaded files')
+
+    jobs = collect(history_dir, attachments_dir, args.channel, args.thumbnails)
+    known = sum(j['size'] or 0 for j in jobs)
+    logger.info('%d unique files referenced (%.1f GB known size, sizes missing for %d)',
+                len(jobs), known / 1e9, sum(1 for j in jobs if not j['size']))
+
     if args.dry_run:
-        logger.info('DRY RUN MODE - No files will be downloaded')
-    
-    # Create a session object to hold configuration
-    class Session:
-        def __init__(self):
-            self.base_url = server_url
-            self.overwrite = args.overwrite
-            self.requests_session = requests.Session()
-            self.metadata_list = []
-    
-    session = Session()
-    
-    # Process all history files
-    stats = process_history_directory(history_dir, attachments_base_dir, session, logger, args.dry_run)
-    
-    # Save metadata index
-    if not args.dry_run and session.metadata_list:
-        save_metadata_index(attachments_base_dir, session.metadata_list, logger)
-    
-    # Print summary
-    logger.info('=' * 80)
-    logger.info('DOWNLOAD SUMMARY')
-    logger.info('=' * 80)
-    logger.info(f'JSON Files Processed: {stats["files_processed"]}')
-    logger.info(f'Attachments Downloaded: {stats["downloaded"]}')
-    logger.info(f'Attachments Skipped: {stats["skipped"]}')
-    logger.info(f'Attachments Failed: {stats["failed"]}')
-    logger.info(f'Total Attachments Found: {stats["downloaded"] + stats["skipped"] + stats["failed"]}')
-    logger.info('=' * 80)
+        for job in jobs[:20]:
+            logger.info('  %s -> %s', job['name'], job['path'])
+        return
+
+    os.makedirs(attachments_dir, exist_ok=True)
+    downloader = Downloader(api['server'], headers, workers)
+    stats = {'downloaded': 0, 'skipped': 0, 'missing': 0, 'failed': 0}
+    index_path = os.path.join(attachments_dir, '_index.jsonl')
+    with open(index_path, 'w', encoding='utf-8') as index, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(downloader.fetch, job): job for job in jobs}
+        for done, future in enumerate(concurrent.futures.as_completed(futures), 1):
+            job = futures[future]
+            try:
+                result = future.result()
+            except Exception:
+                logger.exception('Unexpected error for %s', job['file_id'])
+                result = 'failed'
+            stats[result] += 1
+            if result in ('downloaded', 'skipped'):
+                index.write(json.dumps(dict(job, path=os.path.relpath(
+                    job['path'], attachments_dir)), ensure_ascii=False) + '\n')
+            if done % 500 == 0 or done == len(jobs):
+                logger.info('%d/%d  %s', done, len(jobs), stats)
+
+    logger.info('DONE: %s', stats)
+    if stats['failed']:
+        logger.error('%d files failed; re-run to retry them', stats['failed'])
+        sys.exit(1)
 
 
 if __name__ == '__main__':

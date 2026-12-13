@@ -46,3 +46,8 @@ history-files/*
 # pipenv stuff
 Pipfile.lock
 
+
+# local venv and downloaded files
+.venv/
+attachments/
+*.part

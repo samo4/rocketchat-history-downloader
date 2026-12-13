@@ -1,1 +1,1 @@
-rocketchat_API
+requests>=2.31

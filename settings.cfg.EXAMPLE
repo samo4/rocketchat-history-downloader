@@ -1,12 +1,24 @@
 [files]
 history_output_dir = ./history-files/
 history_statefile = rocketchat-history-statefile.pkl
+# optional
+attachments_dir = ./attachments/
+log_file = export-history.log
 
 [rc-api]
-user = username_goes_here
-pass = pwd_goes_here
-user_id = 
-auth_token = 
 server = https://demo.rocket.chat
-max_msg_count_per_day = 99999
-pause_seconds = 1
+# Either a personal access token (Profile -> Personal Access Tokens; recommended,
+# works with 2FA/SSO) ...
+user_id =
+auth_token =
+# ... or username + password
+user =
+pass =
+# messages per history request; the server may cap this (API_Upper_Count_Limit)
+page_size = 1000
+# minimum seconds between REST calls (rate-limit headers are honoured as well)
+pause_seconds = 0.5
+# also export public channels you can read but have not joined
+include_unjoined_public_channels = true
+# parallel file downloads in download-attachments.py
+download_workers = 4
