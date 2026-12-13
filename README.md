@@ -35,6 +35,29 @@ python download-attachments.py --dry-run settings.cfg
 python download-attachments.py --thumbnails settings.cfg   # also server-made thumbnails
 ```
 
+### Viewer and search
+
+```
+python viewer.py settings.cfg        # indexes new/changed day files, opens http://127.0.0.1:8765
+python viewer.py --reindex settings.cfg
+```
+
+`viewer.py` builds an SQLite FTS5 index (`archive.sqlite`) and serves a local
+web UI. The server listens on 127.0.0.1 only. The UI offers:
+
+- **Search:** full-text search across all rooms (`words`, `"phrase"`,
+  `prefix*`, `-exclude`), filtered by room, user, date range or "with files".
+- **Room browsing:** a room timeline with older/newer paging and a jump to any
+  date.
+- **Threads:** a thread panel. Thread replies found by search open inside
+  their thread.
+- **Message details:** quoted replies, including their images, with a link to
+  the original message. Also images, files, video, link previews, reactions
+  and edit markers.
+
+Images come from `attachments/`. If a file has not been downloaded yet, the
+viewer falls back to the small blurred preview embedded in the message.
+
 `run.sh` runs an incremental export followed by an attachment download, so you
 can schedule it with cron or Task Scheduler.
 

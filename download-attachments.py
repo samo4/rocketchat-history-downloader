@@ -86,7 +86,15 @@ def files_in_message(message, include_thumbnails):
         seen.add(entry['_id'])
         yield entry['_id'], entry.get('name') or entry['_id'], entry.get('size'), entry.get('type')
 
-    for attachment in message.get('attachments') or []:
+    def walk(attachments):
+        # quoted messages ("reply with quote") nest their own attachments
+        for attachment in attachments or []:
+            if not isinstance(attachment, dict):
+                continue
+            yield attachment
+            yield from walk(attachment.get('attachments'))
+
+    for attachment in walk(message.get('attachments')):
         for key in ('title_link', 'image_url', 'video_url', 'audio_url'):
             ref = file_upload_ref(attachment.get(key))
             if ref and ref[0] not in seen:
